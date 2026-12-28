@@ -34,6 +34,11 @@ public:
 
   bool useBarePtrCallConv = false;
 
+  /// Infer `llvm.signext` / `llvm.zeroext` from `siN` / `uiN` function
+  /// argument and result types. Only enable this when the target ABI says
+  /// these types must use those extension attributes.
+  bool inferIntegerExtensionAttrs = false;
+
   enum class AllocLowering {
     /// Use malloc for heap allocations.
     Malloc,

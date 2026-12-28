@@ -559,6 +559,10 @@ def ConvertFuncToLLVMPass : ConversionPass<"convert-func-to-llvm", "ModuleOp"> {
     Option<"indexBitwidth", "index-bitwidth", "unsigned",
            /*default=kDeriveIndexBitwidthFromDataLayout*/"0",
            "Bitwidth of the index type, 0 to use size of machine word">,
+    Option<"inferIntegerExtensionAttrs", "infer-integer-extension-attrs",
+           "bool", /*default=*/"false",
+           "Infer llvm.signext/llvm.zeroext from siN/uiN function signatures. "
+           "Only enable this when the target ABI requires that mapping">,
   ];
 }
 

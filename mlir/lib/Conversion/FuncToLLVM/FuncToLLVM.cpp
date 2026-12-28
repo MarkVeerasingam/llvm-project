@@ -101,7 +101,10 @@ static StringRef getIntegerExtensionAttrName(Type sourceType,
 static DictionaryAttr addIntegerExtensionAttr(DictionaryAttr attrs,
                                               Type sourceType,
                                               Type convertedType,
-                                              OpBuilder &builder) {
+                                              OpBuilder &builder,
+                                              bool inferExtAttrs) {
+  if (!inferExtAttrs)
+    return attrs;
   StringRef extAttrName =
       getIntegerExtensionAttrName(sourceType, convertedType);
   if (extAttrName.empty())
@@ -124,7 +127,8 @@ static DictionaryAttr addIntegerExtensionAttr(DictionaryAttr attrs,
 /// Propagate argument/results attributes.
 static void propagateArgResAttrs(OpBuilder &builder, bool resultStructType,
                                  FunctionOpInterface funcOp,
-                                 LLVM::LLVMFuncOp wrapperFuncOp) {
+                                 LLVM::LLVMFuncOp wrapperFuncOp,
+                                 bool inferExtAttrs) {
   auto funcType = cast<FunctionType>(funcOp.getFunctionType());
   auto wrapperType = wrapperFuncOp.getFunctionType();
   MLIRContext *ctx = builder.getContext();
@@ -135,9 +139,9 @@ static void propagateArgResAttrs(OpBuilder &builder, bool resultStructType,
     if (funcOp.getNumResults() == 1) {
       DictionaryAttr oldAttrs = resAttrs ? cast<DictionaryAttr>(resAttrs[0])
                                          : DictionaryAttr::get(ctx);
-      DictionaryAttr newAttrs =
-          addIntegerExtensionAttr(oldAttrs, funcType.getResult(0),
-                                  wrapperType.getReturnType(), builder);
+      DictionaryAttr newAttrs = addIntegerExtensionAttr(
+          oldAttrs, funcType.getResult(0), wrapperType.getReturnType(), builder,
+          inferExtAttrs);
       if (resAttrs || newAttrs != oldAttrs)
         wrapperFuncOp.setAllResultAttrs(builder.getArrayAttr({newAttrs}));
     } else if (resAttrs) {
@@ -152,9 +156,9 @@ static void propagateArgResAttrs(OpBuilder &builder, bool resultStructType,
   for (unsigned i = 0, e = funcOp.getNumArguments(); i < e; ++i) {
     DictionaryAttr oldAttrs =
         argAttrs ? cast<DictionaryAttr>(argAttrs[i]) : DictionaryAttr::get(ctx);
-    DictionaryAttr newAttrs =
-        addIntegerExtensionAttr(oldAttrs, funcType.getInput(i),
-                                wrapperType.getParamType(i + offset), builder);
+    DictionaryAttr newAttrs = addIntegerExtensionAttr(
+        oldAttrs, funcType.getInput(i), wrapperType.getParamType(i + offset),
+        builder, inferExtAttrs);
     if (newAttrs != oldAttrs)
       hasAnyArgAttrs = true;
     newArgAttrs[i + offset] = newAttrs;
@@ -189,7 +193,8 @@ static void wrapForExternalCallers(OpBuilder &rewriter, Location loc,
       rewriter, loc, llvm::formatv("_mlir_ciface_{0}", funcOp.getName()).str(),
       wrapperFuncType, LLVM::Linkage::External, /*dsoLocal=*/false,
       /*cconv=*/LLVM::CConv::C, /*comdat=*/nullptr, attributes);
-  propagateArgResAttrs(rewriter, !!resultStructType, funcOp, wrapperFuncOp);
+  propagateArgResAttrs(rewriter, !!resultStructType, funcOp, wrapperFuncOp,
+                       typeConverter.getOptions().inferIntegerExtensionAttrs);
 
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(wrapperFuncOp.addEntryBlock(rewriter));
@@ -256,7 +261,8 @@ static void wrapExternalFunction(OpBuilder &builder, Location loc,
       builder, loc, llvm::formatv("_mlir_ciface_{0}", funcOp.getName()).str(),
       wrapperType, LLVM::Linkage::External, /*dsoLocal=*/false,
       /*cconv=*/LLVM::CConv::C, /*comdat=*/nullptr, attributes);
-  propagateArgResAttrs(builder, !!resultStructType, funcOp, wrapperFunc);
+  propagateArgResAttrs(builder, !!resultStructType, funcOp, wrapperFunc,
+                       typeConverter.getOptions().inferIntegerExtensionAttrs);
 
   // The wrapper that we synthetize here should only be visible in this module.
   newFuncOp.setLinkage(LLVM::Linkage::Private);
@@ -452,6 +458,7 @@ static void propagateFunctionArgResAttrs(
     LLVM::LLVMFunctionType llvmType, LLVM::LLVMFuncOp newFuncOp) {
   auto funcType = cast<FunctionType>(funcOp.getFunctionType());
   MLIRContext *ctx = rewriter.getContext();
+  bool inferExtAttrs = converter.getOptions().inferIntegerExtensionAttrs;
 
   // Propagate result attributes. LLVM only supports direct result attributes
   // for functions with a single result.
@@ -463,7 +470,8 @@ static void propagateFunctionArgResAttrs(
                                   ? cast<DictionaryAttr>(resAttrDicts[0])
                                   : DictionaryAttr::get(ctx);
     DictionaryAttr newAttrs = addIntegerExtensionAttr(
-        oldAttrs, funcType.getResult(0), llvmType.getReturnType(), rewriter);
+        oldAttrs, funcType.getResult(0), llvmType.getReturnType(), rewriter,
+        inferExtAttrs);
     if (resAttrDicts || newAttrs != oldAttrs)
       newFuncOp.setAllResultAttrs(rewriter.getArrayAttr({newAttrs}));
   }
@@ -487,7 +495,7 @@ static void propagateFunctionArgResAttrs(
       DictionaryAttr converted = DictionaryAttr::get(ctx, convertedAttrs);
       DictionaryAttr newAttrs = addIntegerExtensionAttr(
           converted, funcType.getInput(i),
-          llvmType.getParamType(mapping->inputNo), rewriter);
+          llvmType.getParamType(mapping->inputNo), rewriter, inferExtAttrs);
       if (newAttrs != converted)
         hasAnyArgAttrs = true;
       newArgAttrs[mapping->inputNo] = newAttrs;
@@ -947,6 +955,7 @@ struct ConvertFuncToLLVMPass
     LowerToLLVMOptions options(&getContext(),
                                dataLayoutAnalysis.getAtOrAbove(m));
     options.useBarePtrCallConv = useBarePtrCallConv;
+    options.inferIntegerExtensionAttrs = inferIntegerExtensionAttrs;
     if (indexBitwidth != kDeriveIndexBitwidthFromDataLayout)
       options.overrideIndexBitwidth(indexBitwidth);
     options.dataLayout = llvm::DataLayout(dataLayout);
