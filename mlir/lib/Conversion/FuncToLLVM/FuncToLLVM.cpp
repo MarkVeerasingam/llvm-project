@@ -82,26 +82,86 @@ static void filterFuncAttributes(FunctionOpInterface func,
   }
 }
 
+/// Return the LLVM extension attribute for a signed or unsigned integer.
+/// Return an empty string for signless integers and for non-integer types.
+static StringRef getIntegerExtensionAttrName(Type sourceType,
+                                             Type convertedType) {
+  auto intType = dyn_cast<IntegerType>(sourceType);
+  if (!intType || !isa<IntegerType>(convertedType))
+    return {};
+  if (intType.isSignedInteger())
+    return LLVM::LLVMDialect::getSExtAttrName();
+  if (intType.isUnsignedInteger())
+    return LLVM::LLVMDialect::getZExtAttrName();
+  return {};
+}
+
+/// Add an extension attribute to `attrs` when the source type is a signed or
+/// unsigned integer. Keep any extension attribute that is already there.
+static DictionaryAttr addIntegerExtensionAttr(DictionaryAttr attrs,
+                                              Type sourceType,
+                                              Type convertedType,
+                                              OpBuilder &builder) {
+  StringRef extAttrName =
+      getIntegerExtensionAttrName(sourceType, convertedType);
+  if (extAttrName.empty())
+    return attrs;
+
+  for (const NamedAttribute &attr : attrs) {
+    StringRef name = attr.getName().getValue();
+    if (name == LLVM::LLVMDialect::getSExtAttrName() ||
+        name == LLVM::LLVMDialect::getZExtAttrName() ||
+        name == LLVM::LLVMDialect::getNoExtAttrName())
+      return attrs;
+  }
+
+  SmallVector<NamedAttribute> newAttrs(attrs.begin(), attrs.end());
+  newAttrs.emplace_back(builder.getStringAttr(extAttrName),
+                        builder.getUnitAttr());
+  return DictionaryAttr::get(builder.getContext(), newAttrs);
+}
+
 /// Propagate argument/results attributes.
 static void propagateArgResAttrs(OpBuilder &builder, bool resultStructType,
                                  FunctionOpInterface funcOp,
                                  LLVM::LLVMFuncOp wrapperFuncOp) {
+  auto funcType = cast<FunctionType>(funcOp.getFunctionType());
+  auto wrapperType = wrapperFuncOp.getFunctionType();
+  MLIRContext *ctx = builder.getContext();
   auto argAttrs = funcOp.getAllArgAttrs();
+  auto resAttrs = funcOp.getAllResultAttrs();
+
   if (!resultStructType) {
-    if (auto resAttrs = funcOp.getAllResultAttrs())
+    if (funcOp.getNumResults() == 1) {
+      DictionaryAttr oldAttrs = resAttrs ? cast<DictionaryAttr>(resAttrs[0])
+                                         : DictionaryAttr::get(ctx);
+      DictionaryAttr newAttrs =
+          addIntegerExtensionAttr(oldAttrs, funcType.getResult(0),
+                                  wrapperType.getReturnType(), builder);
+      if (resAttrs || newAttrs != oldAttrs)
+        wrapperFuncOp.setAllResultAttrs(builder.getArrayAttr({newAttrs}));
+    } else if (resAttrs) {
       wrapperFuncOp.setAllResultAttrs(resAttrs);
-    if (argAttrs)
-      wrapperFuncOp.setAllArgAttrs(argAttrs);
-  } else {
-    SmallVector<Attribute> argAttributes;
-    // Only modify the argument and result attributes when the result is now
-    // an argument.
-    if (argAttrs) {
-      argAttributes.push_back(builder.getDictionaryAttr({}));
-      argAttributes.append(argAttrs.begin(), argAttrs.end());
-      wrapperFuncOp.setAllArgAttrs(argAttributes);
     }
   }
+
+  unsigned offset = resultStructType ? 1 : 0;
+  SmallVector<Attribute> newArgAttrs(wrapperType.getNumParams(),
+                                     builder.getDictionaryAttr({}));
+  bool hasAnyArgAttrs = argAttrs != nullptr;
+  for (unsigned i = 0, e = funcOp.getNumArguments(); i < e; ++i) {
+    DictionaryAttr oldAttrs =
+        argAttrs ? cast<DictionaryAttr>(argAttrs[i]) : DictionaryAttr::get(ctx);
+    DictionaryAttr newAttrs =
+        addIntegerExtensionAttr(oldAttrs, funcType.getInput(i),
+                                wrapperType.getParamType(i + offset), builder);
+    if (newAttrs != oldAttrs)
+      hasAnyArgAttrs = true;
+    newArgAttrs[i + offset] = newAttrs;
+  }
+  if (hasAnyArgAttrs && !newArgAttrs.empty())
+    wrapperFuncOp.setAllArgAttrs(builder.getArrayAttr(newArgAttrs));
+
   cast<FunctionOpInterface>(wrapperFuncOp.getOperation())
       .setVisibility(funcOp.getVisibility());
 }
@@ -390,41 +450,56 @@ static void propagateFunctionArgResAttrs(
     FunctionOpInterface funcOp, ConversionPatternRewriter &rewriter,
     const LLVMTypeConverter &converter, TypeConverter::SignatureConversion &sig,
     LLVM::LLVMFunctionType llvmType, LLVM::LLVMFuncOp newFuncOp) {
-  // Propagate argument/result attributes to all converted arguments/result
-  // obtained after converting a given original argument/result.
-  if (ArrayAttr resAttrDicts = funcOp.getAllResultAttrs()) {
-    assert(!resAttrDicts.empty() && "expected array to be non-empty");
-    if (funcOp.getNumResults() == 1)
-      newFuncOp.setAllResultAttrs(resAttrDicts);
+  auto funcType = cast<FunctionType>(funcOp.getFunctionType());
+  MLIRContext *ctx = rewriter.getContext();
+
+  // Propagate result attributes. LLVM only supports direct result attributes
+  // for functions with a single result.
+  if (funcOp.getNumResults() == 1) {
+    ArrayAttr resAttrDicts = funcOp.getAllResultAttrs();
+    if (resAttrDicts)
+      assert(!resAttrDicts.empty() && "expected array to be non-empty");
+    DictionaryAttr oldAttrs = resAttrDicts
+                                  ? cast<DictionaryAttr>(resAttrDicts[0])
+                                  : DictionaryAttr::get(ctx);
+    DictionaryAttr newAttrs = addIntegerExtensionAttr(
+        oldAttrs, funcType.getResult(0), llvmType.getReturnType(), rewriter);
+    if (resAttrDicts || newAttrs != oldAttrs)
+      newFuncOp.setAllResultAttrs(rewriter.getArrayAttr({newAttrs}));
   }
-  if (ArrayAttr argAttrDicts = funcOp.getAllArgAttrs()) {
-    SmallVector<Attribute> newArgAttrs(llvmType.getNumParams());
-    for (unsigned i = 0, e = funcOp.getNumArguments(); i < e; ++i) {
-      // Some LLVM IR attribute have a type attached to them. During FuncOp ->
-      // LLVMFuncOp conversion these types may have changed. Account for that
-      // change by converting attributes' types as well.
-      auto attrsDict = cast<DictionaryAttr>(argAttrDicts[i]);
-      SmallVector<NamedAttribute, 4> convertedAttrs =
-          convertArgumentAttributes(attrsDict, rewriter, converter);
-      auto mapping = sig.getInputMapping(i);
-      assert(mapping && "unexpected deletion of function argument");
-      // Only attach the new argument attributes if there is a one-to-one
-      // mapping from old to new types. Otherwise, attributes might be
-      // attached to types that they do not support.
-      if (mapping->size == 1) {
-        newArgAttrs[mapping->inputNo] =
-            DictionaryAttr::get(rewriter.getContext(), convertedAttrs);
-        continue;
-      }
-      // TODO: Implement custom handling for types that expand to multiple
-      // function arguments.
-      for (size_t j = 0; j < mapping->size; ++j)
-        newArgAttrs[mapping->inputNo + j] =
-            DictionaryAttr::get(rewriter.getContext(), {});
+
+  ArrayAttr argAttrDicts = funcOp.getAllArgAttrs();
+  SmallVector<Attribute> newArgAttrs(llvmType.getNumParams());
+  bool hasAnyArgAttrs = argAttrDicts != nullptr;
+  for (unsigned i = 0, e = funcOp.getNumArguments(); i < e; ++i) {
+    // Some LLVM IR attributes carry a type. Convert that type too, because it
+    // may change during FuncOp -> LLVMFuncOp conversion.
+    DictionaryAttr oldAttrs = argAttrDicts
+                                  ? cast<DictionaryAttr>(argAttrDicts[i])
+                                  : DictionaryAttr::get(ctx);
+    SmallVector<NamedAttribute, 4> convertedAttrs =
+        convertArgumentAttributes(oldAttrs, rewriter, converter);
+    auto mapping = sig.getInputMapping(i);
+    assert(mapping && "unexpected deletion of function argument");
+    // Only keep attributes when one source argument maps to one LLVM argument.
+    // Otherwise, the attribute may be attached to a type it does not support.
+    if (mapping->size == 1) {
+      DictionaryAttr converted = DictionaryAttr::get(ctx, convertedAttrs);
+      DictionaryAttr newAttrs = addIntegerExtensionAttr(
+          converted, funcType.getInput(i),
+          llvmType.getParamType(mapping->inputNo), rewriter);
+      if (newAttrs != converted)
+        hasAnyArgAttrs = true;
+      newArgAttrs[mapping->inputNo] = newAttrs;
+      continue;
     }
-    if (!newArgAttrs.empty())
-      newFuncOp.setAllArgAttrs(rewriter.getArrayAttr(newArgAttrs));
+    // TODO: Implement custom handling for types that expand to multiple
+    // function arguments.
+    for (size_t j = 0; j < mapping->size; ++j)
+      newArgAttrs[mapping->inputNo + j] = DictionaryAttr::get(ctx, {});
   }
+  if (hasAnyArgAttrs && !newArgAttrs.empty())
+    newFuncOp.setAllArgAttrs(rewriter.getArrayAttr(newArgAttrs));
 }
 
 static void wrapWithCInterface(FunctionOpInterface funcOp,
@@ -516,7 +591,6 @@ FailureOr<LLVM::LLVMFuncOp> mlir::convertFuncOpToLLVMFuncOp(
 }
 
 namespace {
-
 /// FuncOp legalization pattern that converts MemRef arguments to pointers to
 /// MemRef descriptors (LLVM struct data types) containing all the MemRef type
 /// information.
